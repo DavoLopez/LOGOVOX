@@ -103,6 +103,63 @@
             height: 20% !important;
         }
 
+
+        /* --- PAGE FLIP: libro con paso de página --- */
+        #book-stage { position: relative; perspective: 1600px; }
+        #reader-content {
+            position: relative;
+            background: linear-gradient(100deg, #0d1119 0%, #12161f 6%, #161c29 100%);
+            border: 1px solid #1e2638;
+            border-radius: 6px 18px 18px 6px;
+            padding: 22px 20px 34px 28px;
+            box-shadow: inset 14px 0 24px -12px rgba(0,0,0,.85), inset 2px 0 0 rgba(0,255,102,.14), 10px 14px 30px rgba(0,0,0,.45);
+            min-height: 46vh;
+        }
+        #reader-content::after {
+            content: attr(data-page-label);
+            position: absolute; right: 16px; bottom: 8px;
+            font-family: 'JetBrains Mono', monospace; font-size: 10px; color: #64748b;
+        }
+        .page-leaf {
+            position: absolute; inset: 0; z-index: 30; pointer-events: none;
+            transform-style: preserve-3d; will-change: transform;
+        }
+        .page-leaf .leaf-face {
+            position: absolute; inset: 0; overflow: hidden;
+            backface-visibility: hidden; -webkit-backface-visibility: hidden;
+            border: 1px solid #26314a; padding: 22px 20px 34px 28px;
+            color: #cbd5e1; line-height: 1.65;
+            box-shadow: 0 18px 40px rgba(0,0,0,.55);
+        }
+        .page-leaf .leaf-front {
+            background: linear-gradient(100deg, #0d1119 0%, #12161f 6%, #182033 100%);
+            border-radius: 6px 18px 18px 6px;
+        }
+        .page-leaf .leaf-back {
+            transform: rotateY(180deg);
+            background: linear-gradient(260deg, #0d1119 0%, #12161f 6%, #182033 100%);
+            border-radius: 18px 6px 6px 18px;
+            display: flex; align-items: center; justify-content: center;
+            font-family: 'JetBrains Mono', monospace; color: #00ff66; font-size: 13px; letter-spacing: .2em;
+        }
+        .page-leaf.flip-next { transform-origin: left center; animation: flipNext .85s cubic-bezier(.3,.6,.3,1) forwards; }
+        .page-leaf.flip-prev { transform-origin: left center; animation: flipPrev .85s cubic-bezier(.3,.6,.3,1) forwards; }
+        @keyframes flipNext {
+            0% { transform: rotateY(0deg); }
+            45% { transform: rotateY(-88deg) scale(1.015); }
+            100% { transform: rotateY(-178deg); opacity: 0; }
+        }
+        @keyframes flipPrev {
+            0% { transform: rotateY(-178deg); opacity: 0; }
+            12% { opacity: 1; }
+            55% { transform: rotateY(-88deg) scale(1.015); }
+            88% { opacity: 1; }
+            100% { transform: rotateY(0deg); opacity: 0; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            .page-leaf { display: none; }
+        }
+
         /* Drawer lateral de capítulos */
         .drawer-slide {
             transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
@@ -231,10 +288,13 @@
                 </div>
             </div>
 
-            <!-- Contenedor del texto interactivo -->
-            <div id="reader-content" class="text-slate-200 text-base leading-relaxed tracking-wide space-y-4 pb-12 font-sans select-none">
-                <!-- El contenido del libro se inyectará aquí -->
+            <!-- Libro con animación page-flip: desliza a izquierda/derecha para pasar página -->
+            <div id="book-stage">
+                <div id="reader-content" data-page-label="" class="text-slate-200 text-base leading-relaxed tracking-wide font-sans select-none">
+                    <!-- El contenido del libro se inyectará aquí -->
+                </div>
             </div>
+            <p class="text-center text-[10px] font-mono text-slate-500 mt-3">← desliza para pasar página →</p>
         </section>
 
         <!-- MITAD INFERIOR: Panel de Control del Audiolibro -->
@@ -424,6 +484,21 @@
 
         const pdfTitle = document.getElementById('pdf-title');
         const readerContent = document.getElementById('reader-content');
+        // Gesto swipe: izquierda = página siguiente, derecha = anterior
+        let touchStartX = null, touchStartY = null;
+        document.getElementById('text-container').addEventListener('touchstart', (e) => {
+            touchStartX = e.changedTouches[0].clientX;
+            touchStartY = e.changedTouches[0].clientY;
+        }, { passive: true });
+        document.getElementById('text-container').addEventListener('touchend', (e) => {
+            if (touchStartX === null || !totalPages) return;
+            const dx = e.changedTouches[0].clientX - touchStartX;
+            const dy = e.changedTouches[0].clientY - touchStartY;
+            touchStartX = null;
+            if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.6) return;
+            if (dx < 0 && currentPage < totalPages) loadPageContent(currentPage + 1);
+            if (dx > 0 && currentPage > 1) loadPageContent(currentPage - 1);
+        }, { passive: true });
         
         const currentPageNum = document.getElementById('current-page-num');
         const totalPagesNum = document.getElementById('total-pages-num');
@@ -803,9 +878,32 @@
         });
 
         // --- CARGAR TEXTO DE LA PÁGINA ON-DEMAND ---
+        // Animación page-flip: una hoja gira sobre el lomo del libro
+        function animatePageFlip(direction, fromPage, toPage) {
+            const stage = document.getElementById('book-stage');
+            if (!stage || !direction || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+            stage.querySelectorAll('.page-leaf').forEach(el => el.remove());
+            const leaf = document.createElement('div');
+            leaf.className = 'page-leaf ' + (direction > 0 ? 'flip-next' : 'flip-prev');
+            const front = document.createElement('div');
+            front.className = 'leaf-face leaf-front';
+            front.innerHTML = direction > 0 ? readerContent.innerHTML : '<div style="display:flex;height:100%;align-items:center;justify-content:center;font-family:JetBrains Mono,monospace;color:#00ff66;letter-spacing:.2em;font-size:13px">LOGOVOX · ' + toPage + '</div>';
+            const back = document.createElement('div');
+            back.className = 'leaf-face leaf-back';
+            back.textContent = 'LOGOVOX · ' + toPage;
+            leaf.appendChild(front);
+            leaf.appendChild(back);
+            stage.appendChild(leaf);
+            setTimeout(() => leaf.remove(), 900);
+        }
+
         async function loadPageContent(pageNumber) {
+            const direction = pageNumber > currentPage ? 1 : (pageNumber < currentPage ? -1 : 0);
+            const hadContent = readerContent.querySelector('.sentence-block') !== null;
             stopAudio();
             currentPage = pageNumber;
+            readerContent.dataset.pageLabel = '— ' + currentPage + ' —';
+            if (direction !== 0 && hadContent) animatePageFlip(direction, currentPage - direction, currentPage);
             currentPageNum.textContent = currentPage;
             pageEstimate.textContent = `Página ${currentPage}`;
 
