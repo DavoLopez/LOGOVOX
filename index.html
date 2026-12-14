@@ -313,6 +313,7 @@
                         <span class="w-2 h-2 rounded-full bg-neon-500 animate-pulse"></span>
                         Listo para reproducir
                     </p>
+                    <p id="preload-status" class="text-[10px] text-slate-500 font-mono mt-0.5"></p>
                 </div>
 
                 <!-- Ecualizador Animado -->
@@ -595,6 +596,7 @@
         const autoscrollBtn = document.getElementById('autoscroll-btn');
         const equalizer = document.getElementById('equalizer');
         const speechStatusText = document.getElementById('speech-status-text');
+        const preloadStatus = document.getElementById('preload-status');
         
         const progressBar = document.getElementById('progress-bar');
         const progressBarContainer = document.getElementById('progress-bar-container');
@@ -1036,8 +1038,8 @@
                 // Preparar el OCR en segundo plano (descarga/inicio) para
                 // que la primera página escaneada no pague ese arranque.
                 getOCRWorker().catch(() => {});
-                // El escaneo de capítulos espera: primero que lea él.
-                setTimeout(startBackgroundParsing, 4000);
+                // Carga continua de todo el libro en segundo plano (también
+                // detecta los capítulos al pasar por cada página).
                 prefetchNextPages(resumePage);
 
             } catch (err) {
@@ -1073,20 +1075,47 @@
             return promise;
         }
 
-        // Precarga silenciosa: mientras escuchas una página, la siguiente
-        // ya se está reconociendo, así el paso de página es inmediato.
+        // Carga continua en segundo plano: desde que se abre el libro se
+        // van reconociendo TODAS las páginas, empezando por las que siguen
+        // a la que estás leyendo, para que al pasar de página el texto ya
+        // esté listo y no haya espera en la transición. Si saltas a otra
+        // zona, la cola se reordena sola hacia donde estás. Cada página
+        // reconocida queda en la caché del dispositivo, así que este
+        // trabajo solo se hace una vez por libro.
         let prefetching = false;
+        let prefetchGeneration = 0;
         async function prefetchNextPages(fromPage) {
             if (prefetching || !pdfDoc) return;
             prefetching = true;
+            const generation = ++prefetchGeneration;
+            const docAtStart = pdfDoc;
+            let loadedSinceSave = 0;
             try {
-                for (const next of [fromPage + 1, fromPage + 2]) {
-                    if (!pdfDoc || next > totalPages) break;
-                    if (Math.abs(currentPage - fromPage) > 1) break; // saltó a otra zona
-                    if (pageTexts[next - 1] === null) {
-                        await loadSinglePageText(next);
-                        persistProgress();
+                while (pdfDoc === docAtStart && generation === prefetchGeneration) {
+                    // Siguiente página sin cargar, buscando hacia delante
+                    // desde donde está el lector y dando la vuelta al final.
+                    let next = 0;
+                    for (let k = 1; k <= totalPages; k++) {
+                        const candidate = ((currentPage - 1 + k) % totalPages) + 1;
+                        if (pageTexts[candidate - 1] === null) { next = candidate; break; }
                     }
+                    if (!next) break; // libro entero ya cargado
+                    const done = pageTexts.filter(t => t !== null).length;
+                    if (preloadStatus) preloadStatus.textContent =
+                        `Preparando el libro en segundo plano: ${done} de ${totalPages} páginas`;
+                    // Ceder el paso si el lector está esperando una página
+                    while (foregroundPageLoads > 0 && pdfDoc === docAtStart) {
+                        await new Promise(r => setTimeout(r, 200));
+                    }
+                    if (pdfDoc !== docAtStart) break;
+                    await loadSinglePageText(next);
+                    if (++loadedSinceSave >= 10) { loadedSinceSave = 0; persistProgress(); }
+                    // Respiro breve para no ahogar la lectura ni la voz
+                    await new Promise(r => setTimeout(r, 30));
+                }
+                if (pdfDoc === docAtStart && preloadStatus) {
+                    preloadStatus.textContent = 'Libro completo preparado ✓ pasar página es instantáneo';
+                    persistProgress();
                 }
             } catch (e) { /* la precarga nunca debe molestar */ }
             prefetching = false;
