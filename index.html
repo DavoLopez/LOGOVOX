@@ -457,7 +457,8 @@
         let currentPage = 1;
         let totalPages = 0;
         let pageTexts = [];
-        let chapters = []; // Estructura: [{ title, page, sentenceIndex }]
+        let chapters = []; // Estructura: [{ title, page }] — el fin es la página anterior al siguiente
+        let chaptersFromOutline = false; // true si vienen del índice interno del PDF
         let currentSentenceIndex = 0;
         let sentences = [];
         let isPlaying = false;
@@ -610,12 +611,16 @@
                 // Inicializar arreglo de páginas vacías
                 pageTexts = new Array(totalPages).fill(null);
                 chapters = [];
+                chaptersFromOutline = false;
 
                 // Cargar inmediatamente solo la PÁGINA 1 para inicio ultra-rápido
                 loaderStatus.textContent = 'Cargando texto inicial...';
                 await loadSinglePageText(1);
 
-                generateFallbackChapters();
+                // Índice real del PDF si lo trae: nombres y páginas de cada
+                // capítulo sin tener que leer el libro entero.
+                await loadOutlineChapters();
+                if (chapters.length === 0) generateFallbackChapters();
                 populateChaptersMenu();
 
                 // Habilitar botón de reproducir de inmediato
@@ -635,28 +640,43 @@
             }
         });
 
-        // Extrae el texto de una página específica bajo demanda
-        async function loadSinglePageText(pageNumber) {
+        // Extrae el texto de una página específica bajo demanda.
+        // Con scanOnly (escaneo de capítulos en segundo plano) no se hace OCR:
+        // solo se lee la capa de texto, que es rápido, y si la página
+        // necesitaría OCR se deja sin cachear para reconocerla al abrirla.
+        async function loadSinglePageText(pageNumber, scanOnly = false) {
             if (pageTexts[pageNumber - 1] !== null) {
                 return pageTexts[pageNumber - 1];
             }
             try {
                 const page = await pdfDoc.getPage(pageNumber);
                 const textContent = await page.getTextContent();
-                
-                // Extracción mejorada de texto vectorial reconstruyendo líneas y espacios
-                let lastY, text = '';
+
+                // Reconstrucción por posición: en portadas y títulos las letras
+                // suelen venir como piezas sueltas con tracking (R A F A E L).
+                // Si metemos un espacio entre cada pieza, el lector deletrea.
+                // Por eso el espacio solo se añade cuando el hueco entre piezas
+                // es ancho de verdad, como entre dos palabras.
+                let lastY, lastEndX, text = '';
                 for (let item of textContent.items) {
-                    if (lastY !== item.transform[5] && lastY !== undefined) {
+                    if (!item.str) continue;
+                    const x = item.transform[4];
+                    const y = item.transform[5];
+                    const height = item.height || Math.abs(item.transform[3]) || 10;
+                    if (lastY !== undefined && Math.abs(y - lastY) > Math.max(2, height * 0.5)) {
                         text += '\n';
-                    } else if (text.length > 0 && !text.endsWith(' ') && !text.endsWith('\n')) {
-                        text += ' ';
+                        lastEndX = undefined;
+                    } else if (text.length > 0 && !text.endsWith(' ') && !text.endsWith('\n') &&
+                               !item.str.startsWith(' ')) {
+                        const gap = (lastEndX === undefined) ? height : (x - lastEndX);
+                        if (gap > height * 0.22) text += ' ';
                     }
                     text += item.str;
-                    lastY = item.transform[5];
+                    lastY = y;
+                    lastEndX = x + (item.width || 0);
                 }
 
-                let pageString = text.replace(/[ \t]+/g, ' ').trim();
+                let pageString = joinSpacedLetters(text.replace(/[ \t]+/g, ' ').trim());
 
                 // OCR cuando no hay texto vectorial suficiente O cuando el texto
                 // incrustado viene corrupto (libros viejos escaneados con una capa
@@ -664,7 +684,8 @@
                 // En ese caso se reconoce el texto desde la imagen de la página y
                 // se conserva la versión que se lea mejor.
                 if (!pageString || pageString.length < 20 || looksLikeGarbledText(pageString)) {
-                    const ocrString = await extractTextWithOCR(page, pageNumber);
+                    if (scanOnly) return '';
+                    const ocrString = joinSpacedLetters(await extractTextWithOCR(page, pageNumber));
                     if (ocrString && textQualityScore(ocrString) > textQualityScore(pageString)) {
                         pageString = ocrString;
                     } else if (!pageString || pageString.length < 20) {
@@ -684,6 +705,83 @@
                 pageTexts[pageNumber - 1] = `(Error al leer página ${pageNumber})`;
                 return pageTexts[pageNumber - 1];
             }
+        }
+
+        // --- LETRAS SEPARADAS: QUE NO DELETREE ---
+        // En portadas, títulos y algunos OCR el texto viene letra a letra
+        // («R A F A E L   E C H E V E R R Í A») y el sintetizador lo lee
+        // deletreando. Aquí se unen esas letras en palabras antes de leer:
+        // los huecos dobles marcan el fin de palabra y, si todo viene con
+        // huecos simples, se intenta segmentar con un diccionario básico.
+        const SEGMENT_WORDS = new Set(('de la el en y a los del las un una unos unas con por para que es se su al lo como mas pero sus le ya o este si porque esta entre cuando muy sin sobre tambien me hasta hay donde quien desde todo nos durante uno ni contra otros ese eso ante ellos esto mi antes algunos que unos yo otro otras otra el tanto esa estos mucho quienes nada muchos cual poco ella estar estas algunas algo nosotros mi mis tu te ti tu tus ellas nosotras vosotros vosotras os mio mias tuyo tuya ellos ser es son era fue han he ha sido estar esta estan estaba tener tiene tienen tenia hacer hace pueden puede poder decir dice van va ir ver saber querer llegar pasar deber poner parecer quedar creer hablar llevar dejar seguir encontrar llamar venir pensar salir volver tomar conocer vivir sentir tratar mirar contar empezar esperar buscar existir entrar trabajar escribir perder producir ocurrir entender pedir recibir recordar terminar permitir conseguir comenzar servir sacar necesitar resultar cambiar presentar considerar oir jugar estudiar salir poner libro capitulo parte seccion introduccion conclusion prologo epilogo indice autor editorial lenguaje ontologia filosofia historia ciencia arte vida mundo hombre mujer tiempo casa dia ano noche amor muerte dios cuerpo mente alma palabra palabras texto lectura lector pagina obra ensayo teoria practica metodo sistema proceso forma manera caso ejemplo problema pregunta respuesta verdad realidad conocimiento pensamiento cultura sociedad naturaleza persona personas grupo forma parte lugar momento punto nivel tipo clase orden nombre rafael david juan maria jose antonio manuel francisco javier carlos miguel angel pedro pablo fernando jorge luis alberto sergio raul enrique oscar ruben ivan diego alvaro adrian ruben').split(' '));
+
+        function segmentJoinedLetters(word) {
+            const plain = word.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+            const n = word.length;
+            const INF = Infinity;
+            const dp = new Array(n + 1).fill(INF);
+            const prev = new Array(n + 1).fill(-1);
+            dp[0] = 0;
+            const isVowel = ch => 'aeiou'.includes(ch);
+            for (let i = 0; i < n; i++) {
+                if (dp[i] === INF) continue;
+                for (let len = 1; len <= 14 && i + len <= n; len++) {
+                    const chunk = plain.slice(i, i + len);
+                    let cost;
+                    if (SEGMENT_WORDS.has(chunk)) {
+                        cost = 0.5;
+                    } else {
+                        if (len < 3 || len > 12) continue;
+                        const vowels = [...chunk].filter(isVowel).length;
+                        if (!vowels) continue;
+                        cost = 5 + Math.abs(len - 7) * 0.25 + Math.abs(vowels / len - 0.42) * 4;
+                        const start2 = chunk.slice(0, 2);
+                        if (!isVowel(chunk[0]) && !isVowel(chunk[1]) &&
+                            !['ch','ll','rr','br','cr','dr','fr','gr','pr','tr','bl','cl','fl','gl','pl'].includes(start2)) cost += 1.5;
+                        if (!isVowel(chunk[len - 1]) && !'nslrdz'.includes(chunk[len - 1])) cost += 1;
+                        if (/[^aeiou]{3,}/.test(chunk)) cost += 1;
+                    }
+                    if (dp[i] + cost < dp[i + len]) {
+                        dp[i + len] = dp[i] + cost;
+                        prev[i + len] = i;
+                    }
+                }
+            }
+            if (dp[n] === INF || prev[n] <= 0) return [word];
+            const parts = [];
+            for (let at = n; at > 0; at = prev[at]) parts.unshift(word.slice(prev[at], at));
+            return parts;
+        }
+
+        function joinSpacedLetters(text) {
+            if (!text) return text;
+            return text.split('\n').map(line =>
+                line.split(/ {2,}|\t+/).map(segment => {
+                    const tokens = segment.trim().split(' ').filter(Boolean);
+                    const out = [];
+                    let run = [];
+                    const flush = () => {
+                        const joined = run.map(t => t[0]).join('');
+                        const plainJoined = joined.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+                        if (run.length >= 4 || (run.length === 3 &&
+                            (joined === joined.toUpperCase() || SEGMENT_WORDS.has(plainJoined)))) {
+                            const letters = run.map(t => t[0]).join('');
+                            const punct = run[run.length - 1][1] || '';
+                            out.push(segmentJoinedLetters(letters).join(' ') + punct);
+                        } else {
+                            run.forEach(t => out.push(t[0] + (t[1] || '')));
+                        }
+                        run = [];
+                    };
+                    tokens.forEach(token => {
+                        const m = token.match(/^([A-Za-zÁÉÍÓÚÜÑáéíóúüñ])([.,;:!?)]?)$/);
+                        if (m) run.push([m[1], m[2]]);
+                        else { flush(); out.push(token); }
+                    });
+                    flush();
+                    return out.join(' ');
+                }).join(' ')
+            ).join('\n');
         }
 
         // --- CALIDAD DEL TEXTO EXTRAÍDO ---
@@ -775,7 +873,11 @@
                         console.warn('OCR con worker falló, probando método directo', workerErr);
                         result = await Tesseract.recognize(canvas, 'spa');
                     }
-                    return result.data.text.replace(/\s+/g, ' ').trim();
+                    // Conservar los saltos de línea: ayudan a unir letras
+                    // separadas y a detectar títulos de capítulo.
+                    return result.data.text.split('\n')
+                        .map(l => l.replace(/[ \t]+/g, ' ').trim())
+                        .filter(Boolean).join('\n');
                 }
             } catch (err) {
                 console.warn(`Falló el OCR en la página ${pageNumber}:`, err);
@@ -783,73 +885,156 @@
             return '';
         }
 
-        // Procesa el resto del libro en segundo plano de manera ligera sin congelar la app
+        // Escaneo ligero en segundo plano SOLO para localizar capítulos:
+        // lee la capa de texto de cada página (rápido, sin OCR y sin crear
+        // páginas de lectura). El OCR se hace al abrir cada página.
+        // Si el índice ya vino del PDF, no hace falta escanear nada.
         async function startBackgroundParsing() {
-            if (isParsingInBackground) return;
+            if (isParsingInBackground || chaptersFromOutline) return;
             isParsingInBackground = true;
+            const docAtStart = pdfDoc;
 
             for (let i = 2; i <= totalPages; i++) {
-                if (!pdfDoc) break;
+                if (!pdfDoc || pdfDoc !== docAtStart) break;
                 if (pageTexts[i - 1] === null) {
-                    await loadSinglePageText(i);
-                    // Pausa breve para dar aire al hilo principal
-                    await new Promise(r => setTimeout(r, 20));
+                    const before = chapters.length;
+                    await loadSinglePageText(i, true);
+                    if (chapters.length !== before) populateChaptersMenu();
+                    await new Promise(r => setTimeout(r, 10));
                 }
             }
-            
-            // Actualizar menú de capítulos con los hallazgos en segundo plano
-            if (chapters.length > 0) {
-                populateChaptersMenu();
-            }
+
+            populateChaptersMenu();
             isParsingInBackground = false;
         }
 
-        // --- DETECCIÓN INTELIGENTE DE CAPÍTULOS ---
-        function detectChaptersInText(text, pageNumber) {
-            const chapterRegex = /(?:cap[ií]tulo|chapter|secci[oó]n|parte)\s+([0-9ivxlcdm]+)?[\s\:\.-]*([^\n\r.]+)?/gi;
-            let match;
-            while ((match = chapterRegex.exec(text)) !== null) {
-                const fullMatch = match[0].trim();
-                if (fullMatch.length > 4 && fullMatch.length < 70) {
-                    const isDuplicate = chapters.some(c => c.page === pageNumber && c.title.toLowerCase() === fullMatch.toLowerCase());
-                    if (!isDuplicate) {
-                        chapters.push({
-                            title: fullMatch,
-                            page: pageNumber
-                        });
-                    }
+        // --- CAPÍTULOS: dónde empieza y dónde termina cada uno ---
+        // El índice es solo eso: nombre del capítulo y su rango de páginas.
+        // El fin de un capítulo es la página anterior al siguiente (y el
+        // último llega al final del libro). Nada de entradas por página.
+        function sortAndCleanChapters() {
+            const seen = new Set();
+            chapters = chapters
+                .filter(c => c && c.title && c.page >= 1 && c.page <= totalPages)
+                .sort((a, b) => a.page - b.page)
+                .filter(c => {
+                    const key = c.page + '|' + c.title.toLowerCase();
+                    if (seen.has(key)) return false;
+                    seen.add(key);
+                    return true;
+                });
+        }
+
+        function chapterEndPage(index) {
+            const next = chapters[index + 1];
+            return next ? Math.max(chapters[index].page, next.page - 1) : totalPages;
+        }
+
+        // 1) Índice interno del PDF (marcadores): la fuente más fiable.
+        async function loadOutlineChapters() {
+            try {
+                const outline = await pdfDoc.getOutline();
+                if (!outline || outline.length === 0) return false;
+                const flat = [];
+                const walk = (items, depth) => {
+                    (items || []).forEach(item => {
+                        flat.push({ title: item.title, dest: item.dest, depth });
+                        walk(item.items, depth + 1);
+                    });
+                };
+                walk(outline, 0);
+                // Capítulos = nivel principal; si solo hay uno, usar todos.
+                let chosen = flat.filter(e => e.depth === 0);
+                if (chosen.length < 2) chosen = flat;
+
+                const found = [];
+                for (const entry of chosen) {
+                    try {
+                        let dest = entry.dest;
+                        if (typeof dest === 'string') dest = await pdfDoc.getDestination(dest);
+                        if (!dest || dest[0] === undefined) continue;
+                        const page = (typeof dest[0] === 'number')
+                            ? dest[0] + 1
+                            : (await pdfDoc.getPageIndex(dest[0])) + 1;
+                        const title = joinSpacedLetters((entry.title || '').trim()).replace(/\s+/g, ' ');
+                        if (title) found.push({ title, page });
+                    } catch (e) { /* marcador sin destino válido: se salta */ }
                 }
+                if (found.length === 0) return false;
+                chapters = found;
+                chaptersFromOutline = true;
+                sortAndCleanChapters();
+                return chapters.length > 0;
+            } catch (e) {
+                console.warn('Sin índice interno utilizable', e);
+                return false;
             }
         }
 
+        // 2) Sin índice interno: detectar el encabezado de capítulo al
+        // principio de una línea («Capítulo 3», «CAPÍTULO III: El lenguaje»,
+        // «Parte segunda»...). Las menciones dentro del texto no cuentan, y
+        // una página llena de encabezados es la tabla de contenido, no
+        // capítulos de verdad, así que se ignora.
+        function detectChaptersInText(text, pageNumber) {
+            if (chaptersFromOutline || !text) return;
+            const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+            const headingRe = /^(cap[ií]tulo|chapter|secci[oó]n|parte|libro)\s+([0-9]{1,3}|[ivxlcdm]{1,7}|primera?|segunda?|tercera?|cuarta?|quinta?|sexta?|s[eé]ptima?|octava?|novena?|d[eé]cima?)\b\s*[:.\-–—]?\s*(.*)$/i;
+            const foundHere = [];
+            lines.forEach((line, i) => {
+                if (line.length > 90 || /\.{3,}/.test(line)) return;
+                const m = line.match(headingRe);
+                if (!m || /^\d{1,4}$/.test(m[3] || '')) return;
+                let title = line.replace(/\s+/g, ' ');
+                // Título en la línea siguiente («Capítulo 3» / «El lenguaje»)
+                if (!m[3] && lines[i + 1] && lines[i + 1].length <= 70 &&
+                    !/[.!?]$/.test(lines[i + 1]) && /^[A-ZÁÉÍÓÚÜÑ¿¡«"']/.test(lines[i + 1]) &&
+                    !headingRe.test(lines[i + 1])) {
+                    title += ': ' + lines[i + 1];
+                }
+                foundHere.push({ title, page: pageNumber });
+            });
+            if (foundHere.length === 0 || foundHere.length > 3) return;
+            // Quitar la entrada provisional «Libro completo» si la había
+            chapters = chapters.filter(c => !(c.page === 1 && c.title === 'Libro completo'));
+            foundHere.forEach(c => {
+                if (!chapters.some(x => x.page === c.page && x.title.toLowerCase() === c.title.toLowerCase())) {
+                    chapters.push(c);
+                }
+            });
+            sortAndCleanChapters();
+        }
+
+        // Sin capítulos detectados todavía: una sola entrada para todo el
+        // libro, en vez de inventar capítulos cada X páginas.
         function generateFallbackChapters() {
-            chapters = [];
-            const step = Math.max(1, Math.floor(totalPages / 10));
-            for (let p = 1; p <= totalPages; p += step) {
-                chapters.push({
-                    title: `Capítulo - Pág. ${p}`,
-                    page: p
-                });
-            }
+            chapters = [{ title: 'Libro completo', page: 1 }];
         }
 
         function populateChaptersMenu() {
+            sortAndCleanChapters();
             chapterSelect.innerHTML = '';
             chaptersListContainer.innerHTML = '';
             chaptersCountBadge.textContent = chapters.length;
 
             chapters.forEach((chap, idx) => {
+                const end = chapterEndPage(idx);
+                const range = end > chap.page ? `Págs. ${chap.page}–${end}` : `Pág. ${chap.page}`;
                 const option = document.createElement('option');
                 option.value = idx;
-                option.textContent = chap.title;
+                option.textContent = `${chap.title} (${range})`;
                 chapterSelect.appendChild(option);
 
                 const item = document.createElement('button');
                 item.className = 'w-full text-left p-2.5 rounded-xl bg-darkbg hover:bg-neon-500/10 border border-darkborder hover:border-neon-500/40 text-xs text-slate-300 hover:text-neon-500 transition flex items-center justify-between group';
-                item.innerHTML = `
-                    <span class="font-medium truncate pr-2">${chap.title}</span>
-                    <span class="text-[10px] font-mono bg-darkcard px-2 py-0.5 rounded-md text-slate-400 group-hover:text-neon-500">Pág ${chap.page}</span>
-                `;
+                const name = document.createElement('span');
+                name.className = 'font-medium truncate pr-2';
+                name.textContent = chap.title;
+                const badge = document.createElement('span');
+                badge.className = 'text-[10px] font-mono bg-darkcard px-2 py-0.5 rounded-md text-slate-400 group-hover:text-neon-500 whitespace-nowrap';
+                badge.textContent = range;
+                item.appendChild(name);
+                item.appendChild(badge);
                 item.addEventListener('click', () => {
                     jumpToChapter(idx);
                     closeChaptersDrawer();
@@ -997,8 +1182,8 @@
                 text = await loadSinglePageText(currentPage);
             }
 
-            text = text || '';
-            
+            text = joinSpacedLetters(text || '');
+
             // Fragmentar texto en oraciones/párrafos
             sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
             if (sentences.length === 0 && text.length > 0) sentences = [text];
