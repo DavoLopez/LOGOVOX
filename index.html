@@ -658,9 +658,18 @@
 
                 let pageString = text.replace(/[ \t]+/g, ' ').trim();
 
-                // Si no se detectó texto vectorial suficiente (menor a 20 caracteres), aplicamos OCR mediante Tesseract
-                if (!pageString || pageString.length < 20) {
-                    pageString = await extractTextWithOCR(page, pageNumber);
+                // OCR cuando no hay texto vectorial suficiente O cuando el texto
+                // incrustado viene corrupto (libros viejos escaneados con una capa
+                // de texto ilegible: números, paréntesis, arrobas, porcentajes...).
+                // En ese caso se reconoce el texto desde la imagen de la página y
+                // se conserva la versión que se lea mejor.
+                if (!pageString || pageString.length < 20 || looksLikeGarbledText(pageString)) {
+                    const ocrString = await extractTextWithOCR(page, pageNumber);
+                    if (ocrString && textQualityScore(ocrString) > textQualityScore(pageString)) {
+                        pageString = ocrString;
+                    } else if (!pageString || pageString.length < 20) {
+                        pageString = ocrString;
+                    }
                 }
                 
                 const finalStr = pageString || `(Página ${pageNumber} sin contenido de texto reconocible)`;
@@ -677,21 +686,95 @@
             }
         }
 
+        // --- CALIDAD DEL TEXTO EXTRAÍDO ---
+        // Un texto legible en español tiene muchas letras, bastantes vocales y
+        // casi todas las palabras contienen alguna vocal. Una capa de texto
+        // corrupta de un escaneo viejo, en cambio, está llena de símbolos y
+        // números y apenas tiene vocales. Eso nos permite detectarla y pasar
+        // al reconocimiento de texto en la imagen (OCR).
+        function textQualityScore(str) {
+            if (!str) return 0;
+            const compact = str.replace(/\s+/g, '');
+            if (!compact.length) return 0;
+            const letters = (compact.match(/[a-záéíóúüñ]/gi) || []).length;
+            const vowels = (compact.match(/[aeiouáéíóúü]/gi) || []).length;
+            const symbols = (compact.match(/[^a-záéíóúüñ0-9.,;:¡!¿?'"«»()\-—]/gi) || []).length;
+            const words = str.split(/\s+/).filter(w => /[a-záéíóúüñ]/i.test(w));
+            const wordsWithVowel = words.filter(w => /[aeiouáéíóúü]/i.test(w)).length;
+            const letterRatio = letters / compact.length;
+            const vowelRatio = letters ? vowels / letters : 0;
+            const symbolRatio = symbols / compact.length;
+            const wordVowelRatio = words.length ? wordsWithVowel / words.length : 0;
+            return (letterRatio * 0.45) + (Math.min(vowelRatio / 0.45, 1) * 0.25) +
+                   (wordVowelRatio * 0.2) + ((1 - Math.min(symbolRatio / 0.2, 1)) * 0.1);
+        }
+
+        function looksLikeGarbledText(str) {
+            if (!str || str.length < 40) return false;
+            const compact = str.replace(/\s+/g, '');
+            const letters = (compact.match(/[a-záéíóúüñ]/gi) || []).length;
+            const vowels = (compact.match(/[aeiouáéíóúü]/gi) || []).length;
+            const symbols = (compact.match(/[^a-záéíóúüñ0-9.,;:¡!¿?'"«»()\-—]/gi) || []).length;
+            const letterRatio = letters / compact.length;
+            const vowelRatio = letters ? vowels / letters : 0;
+            const symbolRatio = symbols / compact.length;
+            return letterRatio < 0.55 || vowelRatio < 0.22 || symbolRatio > 0.15 ||
+                   textQualityScore(str) < 0.55;
+        }
+
+        // Trabajador OCR reutilizable: crear uno por página es muy lento.
+        let ocrWorkerPromise = null;
+        async function getOCRWorker() {
+            if (!window.Tesseract) return null;
+            if (!ocrWorkerPromise) {
+                ocrWorkerPromise = (async () => {
+                    const worker = await Tesseract.createWorker('spa');
+                    await worker.setParameters({
+                        tessedit_pageseg_mode: '6',
+                        preserve_interword_spaces: '1'
+                    });
+                    return worker;
+                })().catch(err => { ocrWorkerPromise = null; throw err; });
+            }
+            return ocrWorkerPromise;
+        }
+
         // Función de respaldo OCR para páginas escaneadas o en formato imagen
         async function extractTextWithOCR(page, pageNumber) {
             try {
-                const viewport = page.getViewport({ scale: 1.5 });
+                if (loaderState && !loaderState.classList.contains('hidden')) {
+                    loaderStatus.textContent = `Reconociendo texto en la imagen de la página ${pageNumber} (OCR)...`;
+                }
+                // Render a mayor resolución: el OCR de libros viejos lo necesita.
+                const baseViewport = page.getViewport({ scale: 1 });
+                const scale = Math.min(3, Math.max(1.5, 2600 / baseViewport.width));
+                const viewport = page.getViewport({ scale });
                 const canvas = document.createElement('canvas');
-                const context = canvas.getContext('2d');
-                canvas.height = viewport.height;
-                canvas.width = viewport.width;
+                const context = canvas.getContext('2d', { willReadFrequently: true });
+                canvas.height = Math.floor(viewport.height);
+                canvas.width = Math.floor(viewport.width);
 
                 await page.render({ canvasContext: context, viewport: viewport }).promise;
 
+                // Escala de grises con contraste reforzado para papel amarillento
+                const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+                const data = imageData.data;
+                for (let i = 0; i < data.length; i += 4) {
+                    let gray = (data[i] * 0.299) + (data[i + 1] * 0.587) + (data[i + 2] * 0.114);
+                    gray = Math.max(0, Math.min(255, (gray - 128) * 1.25 + 128));
+                    data[i] = data[i + 1] = data[i + 2] = gray;
+                }
+                context.putImageData(imageData, 0, 0);
+
                 if (window.Tesseract) {
-                    const result = await Tesseract.recognize(canvas, 'spa', {
-                        logger: m => console.log(`OCR Pág ${pageNumber}:`, m)
-                    });
+                    let result;
+                    try {
+                        const worker = await getOCRWorker();
+                        result = await worker.recognize(canvas);
+                    } catch (workerErr) {
+                        console.warn('OCR con worker falló, probando método directo', workerErr);
+                        result = await Tesseract.recognize(canvas, 'spa');
+                    }
                     return result.data.text.replace(/\s+/g, ' ').trim();
                 }
             } catch (err) {
