@@ -781,6 +781,12 @@
                         bookmarks: bookmarks,
                         contrast: ocrContrast,
                         pronunciation: pronunciation,
+                        // Texto ya extraído/reconocido por página (solo texto,
+                        // en este dispositivo): evita repetir el OCR lento
+                        // al volver a cargar el mismo libro.
+                        cachedPages: Object.fromEntries(pageTexts
+                            .map((t, i) => [i + 1, t])
+                            .filter(([, t]) => t && !t.startsWith('(Página') && !t.startsWith('(Error'))),
                         updatedAt: Date.now()
                     });
                 } catch (e) {
@@ -986,6 +992,13 @@
                     resumeSentence = saved.currentSentenceIndex || 0;
                     ocrContrast = saved.contrast || 1.25;
                     pronunciation = saved.pronunciation || {};
+                    if (saved.cachedPages) {
+                        // Páginas ya reconocidas antes: carga instantánea
+                        for (const [pg, txt] of Object.entries(saved.cachedPages)) {
+                            const n = parseInt(pg, 10);
+                            if (n >= 1 && n <= totalPages && typeof txt === 'string') pageTexts[n - 1] = txt;
+                        }
+                    }
                     if (saved.chapters && saved.chapters.length > 1) {
                         chapters = saved.chapters;
                         chaptersFromOutline = !!saved.chaptersFromOutline;
@@ -1020,7 +1033,12 @@
                 currentPage = resumePage;
                 currentSentenceIndex = resumeSentence;
                 persistProgress();
-                startBackgroundParsing();
+                // Preparar el OCR en segundo plano (descarga/inicio) para
+                // que la primera página escaneada no pague ese arranque.
+                getOCRWorker().catch(() => {});
+                // El escaneo de capítulos espera: primero que lea él.
+                setTimeout(startBackgroundParsing, 4000);
+                prefetchNextPages(resumePage);
 
             } catch (err) {
                 console.error(err);
@@ -1035,7 +1053,46 @@
         // Con scanOnly (escaneo de capítulos en segundo plano) no se hace OCR:
         // solo se lee la capa de texto, que es rápido, y si la página
         // necesitaría OCR se deja sin cachear para reconocerla al abrirla.
-        async function loadSinglePageText(pageNumber, scanOnly = false) {
+        const pageLoadsInFlight = new Map();
+        let foregroundPageLoads = 0;
+
+        function loadSinglePageText(pageNumber, scanOnly = false) {
+            if (pageTexts[pageNumber - 1] !== null) {
+                return Promise.resolve(pageTexts[pageNumber - 1]);
+            }
+            // Si esa página ya se está cargando (precarga), esperar a la
+            // misma carga en vez de repetir el OCR dos veces.
+            if (!scanOnly && pageLoadsInFlight.has(pageNumber)) {
+                return pageLoadsInFlight.get(pageNumber);
+            }
+            const promise = loadSinglePageTextInner(pageNumber, scanOnly);
+            if (!scanOnly) {
+                pageLoadsInFlight.set(pageNumber, promise);
+                promise.finally(() => pageLoadsInFlight.delete(pageNumber));
+            }
+            return promise;
+        }
+
+        // Precarga silenciosa: mientras escuchas una página, la siguiente
+        // ya se está reconociendo, así el paso de página es inmediato.
+        let prefetching = false;
+        async function prefetchNextPages(fromPage) {
+            if (prefetching || !pdfDoc) return;
+            prefetching = true;
+            try {
+                for (const next of [fromPage + 1, fromPage + 2]) {
+                    if (!pdfDoc || next > totalPages) break;
+                    if (Math.abs(currentPage - fromPage) > 1) break; // saltó a otra zona
+                    if (pageTexts[next - 1] === null) {
+                        await loadSinglePageText(next);
+                        persistProgress();
+                    }
+                }
+            } catch (e) { /* la precarga nunca debe molestar */ }
+            prefetching = false;
+        }
+
+        async function loadSinglePageTextInner(pageNumber, scanOnly = false) {
             if (pageTexts[pageNumber - 1] !== null) {
                 return pageTexts[pageNumber - 1];
             }
@@ -1236,7 +1293,7 @@
                 }
                 // Render a mayor resolución: el OCR de libros viejos lo necesita.
                 const baseViewport = page.getViewport({ scale: 1 });
-                const scale = Math.min(3, Math.max(1.5, 2600 / baseViewport.width));
+                const scale = Math.min(2.6, Math.max(1.5, 2200 / baseViewport.width));
                 const viewport = page.getViewport({ scale });
                 const canvas = document.createElement('canvas');
                 const context = canvas.getContext('2d', { willReadFrequently: true });
@@ -1248,9 +1305,12 @@
                 // Escala de grises con contraste reforzado para papel amarillento
                 const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
                 const data = imageData.data;
+                // Tabla de contraste precalculada + aritmética entera:
+                // mucho más rápido que calcular cada píxel con decimales.
+                const lut = new Uint8ClampedArray(256);
+                for (let v = 0; v < 256; v++) lut[v] = (v - 128) * ocrContrast + 128;
                 for (let i = 0; i < data.length; i += 4) {
-                    let gray = (data[i] * 0.299) + (data[i + 1] * 0.587) + (data[i + 2] * 0.114);
-                    gray = Math.max(0, Math.min(255, (gray - 128) * ocrContrast + 128));
+                    const gray = lut[(data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8];
                     data[i] = data[i + 1] = data[i + 2] = gray;
                 }
                 context.putImageData(imageData, 0, 0);
@@ -1287,11 +1347,17 @@
 
             for (let i = 2; i <= totalPages; i++) {
                 if (!pdfDoc || pdfDoc !== docAtStart) break;
+                // Nunca competir con la página que se está leyendo ni con
+                // la precarga de la siguiente: esperar a que estén libres.
+                while (foregroundPageLoads > 0 || prefetching) {
+                    await new Promise(r => setTimeout(r, 250));
+                    if (!pdfDoc || pdfDoc !== docAtStart) break;
+                }
                 if (pageTexts[i - 1] === null) {
                     const before = chapters.length;
                     await loadSinglePageText(i, true);
                     if (chapters.length !== before) populateChaptersMenu();
-                    await new Promise(r => setTimeout(r, 10));
+                    await new Promise(r => setTimeout(r, 60));
                 }
             }
 
@@ -1599,7 +1665,9 @@
 
             let text = pageTexts[currentPage - 1];
             if (text === null && pdfDoc) {
-                text = await loadSinglePageText(currentPage);
+                foregroundPageLoads++;
+                try { text = await loadSinglePageText(currentPage); }
+                finally { foregroundPageLoads--; }
             }
 
             text = joinSpacedLetters(text || '');
@@ -1612,6 +1680,8 @@
             renderInteractiveText();
             updateProgress();
             persistProgress();
+            // Mientras escucha esta página, preparar las dos siguientes
+            prefetchNextPages(currentPage);
         }
 
         // Renderizar spans interactivos para cada frase
