@@ -328,6 +328,7 @@
             <div class="mb-4">
                 <div class="flex justify-between text-[10px] font-mono text-slate-400 mb-1">
                     <span id="progress-text">0% completado</span>
+                    <span id="time-remaining"></span>
                     <span id="page-estimate">Página 1</span>
                 </div>
                 <div class="relative w-full h-2 bg-darkbg rounded-full overflow-hidden border border-darkborder cursor-pointer" id="progress-bar-container">
@@ -411,6 +412,10 @@
             </div>
 
             <div class="border-t border-darkborder pt-3">
+                <button id="export-notes-btn" class="w-full bg-darkbg border border-darkborder text-slate-300 font-bold py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 hover:border-neon-500/50 hover:text-neon-500 transition mb-2">
+                    <i class="ph-bold ph-note-pencil text-base"></i>
+                    Exportar frases marcadas y notas
+                </button>
                 <button id="export-session-drawer-btn" class="w-full bg-darkbg border border-neon-500/50 text-neon-500 font-bold py-2.5 rounded-xl text-xs flex items-center justify-center gap-2 hover:bg-neon-500 hover:text-darkbg transition">
                     <i class="ph-bold ph-download-simple text-base"></i>
                     Exportar Sesión LOGOVOX
@@ -467,6 +472,26 @@
                 <p class="text-[10px] text-slate-500 leading-relaxed">Súbelo si el papel está amarillento o la tinta se ve débil; al aplicar se vuelve a reconocer la página actual.</p>
             </div>
 
+            <!-- Temporizador para dormir -->
+            <div class="space-y-2">
+                <label class="text-xs font-mono text-slate-400 block">TEMPORIZADOR PARA DORMIR</label>
+                <select id="sleep-select" class="w-full bg-darkbg border border-darkborder text-white text-xs rounded-2xl p-3 focus:outline-none focus:border-neon-500">
+                    <option value="0">Sin temporizador</option>
+                    <option value="15">Parar en 15 minutos</option>
+                    <option value="30">Parar en 30 minutos</option>
+                    <option value="45">Parar en 45 minutos</option>
+                    <option value="60">Parar en 60 minutos</option>
+                    <option value="chapter">Parar al terminar el capítulo</option>
+                </select>
+            </div>
+
+            <!-- Diccionario de pronunciación de este libro -->
+            <div class="space-y-2">
+                <label class="text-xs font-mono text-slate-400 block">PRONUNCIACIÓN (UNA POR LÍNEA)</label>
+                <textarea id="pronunciation-input" rows="3" placeholder="Echeverría = echeberría&#10;Heidegger = jáideguer" class="w-full bg-darkbg border border-darkborder text-white text-xs rounded-2xl p-3 focus:outline-none focus:border-neon-500"></textarea>
+                <p class="text-[10px] text-slate-500 leading-relaxed">Si la voz dice mal un nombre, escribe cómo debe decirlo. Se guarda con este libro.</p>
+            </div>
+
             <button id="save-settings-btn" class="w-full bg-neon-500 text-darkbg font-bold py-3 rounded-2xl text-xs uppercase tracking-wider neon-glow hover:bg-neon-400 transition">
                 Aplicar Cambios
             </button>
@@ -505,6 +530,10 @@
         let resumePage = 1;
         let resumeSentence = 0;
         let saveTimer = null;
+        let pronunciation = {}; // { palabra: cómo se dice }
+        let sleepTimerId = null;
+        let sleepAtChapterEnd = false;
+        const headerFooterCounts = {};
 
         // Elementos DOM
         const pdfInput = document.getElementById('pdf-input');
@@ -586,6 +615,10 @@
         const bookmarksListContainer = document.getElementById('bookmarks-list-container');
         const savedBooksBox = document.getElementById('saved-books');
         const savedBooksList = document.getElementById('saved-books-list');
+        const timeRemaining = document.getElementById('time-remaining');
+        const sleepSelect = document.getElementById('sleep-select');
+        const pronunciationInput = document.getElementById('pronunciation-input');
+        const exportNotesBtn = document.getElementById('export-notes-btn');
 
         const speeds = [0.8, 1.0, 1.2, 1.5, 1.75, 2.0];
 
@@ -615,6 +648,83 @@
                 }
                 voiceSelect.appendChild(option);
             });
+        }
+
+        // --- SALTAR CABECERAS Y PIES DE PÁGINA ---
+        // Como los readers: no leer el número de página ni el título que se
+        // repite arriba/abajo en cada hoja. Una línea corta sin puntuación
+        // de frase que se repite en varias páginas es cabecera o pie.
+        function stripHeaderFooter(text) {
+            if (!text) return text;
+            let lines = text.split('\n').map(l => l.trim()).filter(Boolean);
+            if (lines.length < 3) return text;
+            const isPageNumber = l => /^[0-9]{1,4}$/.test(l) || /^[ivxlcdm]{1,7}$/i.test(l) ||
+                /^p[áa]g(ina)?\.?\s*[0-9]{1,4}$/i.test(l) || /^[-–—·]\s*[0-9]{1,4}\s*[-–—·]$/.test(l);
+            const isHeading = l => /^(cap[ií]tulo|chapter|secci[oó]n|parte|libro)\b/i.test(l);
+            const repeatedShort = l => {
+                if (l.length > 60 || /[.!?;]$/.test(l) || isHeading(l)) return false;
+                const key = l.toLowerCase();
+                headerFooterCounts[key] = (headerFooterCounts[key] || 0) + 1;
+                return headerFooterCounts[key] >= 3;
+            };
+            if (isPageNumber(lines[0]) || repeatedShort(lines[0])) lines.shift();
+            if (lines.length > 2 && (isPageNumber(lines[lines.length - 1]) || repeatedShort(lines[lines.length - 1]))) lines.pop();
+            return lines.join('\n');
+        }
+
+        // --- PRONUNCIACIÓN PERSONAL ---
+        function applyPronunciation(text) {
+            let out = text;
+            Object.entries(pronunciation).forEach(([word, say]) => {
+                if (!word || !say) return;
+                const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                out = out.replace(new RegExp('(^|[^A-Za-zÁÉÍÓÚÜÑáéíóúüñ])' + escaped + '(?![A-Za-zÁÉÍÓÚÜÑáéíóúüñ])', 'gi'),
+                    (m, pre) => pre + say);
+            });
+            return out;
+        }
+
+        // --- TIEMPO RESTANTE (estilo Kindle) ---
+        function formatMinutes(min) {
+            min = Math.max(1, Math.round(min));
+            if (min < 60) return min + ' min';
+            const h = Math.floor(min / 60), m = min % 60;
+            return h + ' h' + (m ? ' ' + m + ' min' : '');
+        }
+        function updateTimeRemaining() {
+            if (!totalPages || !sentences.length) { timeRemaining.textContent = ''; return; }
+            const loaded = pageTexts.filter(t => t);
+            const avgWords = loaded.length
+                ? loaded.reduce((sum, t) => sum + t.split(/\s+/).length, 0) / loaded.length
+                : 280;
+            const pageFractionLeft = 1 - (currentSentenceIndex / sentences.length);
+            const idx = chapters.reduce((acc, c, i) => (c.page <= currentPage ? i : acc), 0);
+            const chapterEnd = chapters.length ? chapterEndPage(idx) : totalPages;
+            const wordsChapter = avgWords * Math.max(0, (chapterEnd - currentPage) + pageFractionLeft);
+            const wordsBook = avgWords * Math.max(0, (totalPages - currentPage) + pageFractionLeft);
+            const wpm = 150 * speechRate;
+            timeRemaining.textContent = chapters.length > 1
+                ? `Cap. ${formatMinutes(wordsChapter / wpm)} · Libro ${formatMinutes(wordsBook / wpm)}`
+                : `Quedan ${formatMinutes(wordsBook / wpm)}`;
+        }
+
+        // --- TEMPORIZADOR PARA DORMIR ---
+        function setSleepTimer(value) {
+            clearTimeout(sleepTimerId);
+            sleepTimerId = null;
+            sleepAtChapterEnd = value === 'chapter';
+            const minutes = parseInt(value, 10);
+            if (minutes > 0) {
+                sleepTimerId = setTimeout(() => {
+                    stopAudio();
+                    speechStatusText.textContent = 'Temporizador: lectura detenida. Buenas noches 🌙';
+                    sleepSelect.value = '0';
+                    persistProgress();
+                }, minutes * 60 * 1000);
+                speechStatusText.textContent = `Parará en ${minutes} minutos`;
+            } else if (sleepAtChapterEnd) {
+                speechStatusText.textContent = 'Parará al terminar el capítulo';
+            }
         }
 
         // --- GUARDADO LIGERO (sin guardar el libro) ---
@@ -670,6 +780,7 @@
                         chaptersFromOutline: chaptersFromOutline,
                         bookmarks: bookmarks,
                         contrast: ocrContrast,
+                        pronunciation: pronunciation,
                         updatedAt: Date.now()
                     });
                 } catch (e) {
@@ -760,6 +871,12 @@
                 meta.className = 'block text-[10px] font-mono text-neon-500 mt-1';
                 meta.textContent = 'Pág. ' + mark.page;
                 main.appendChild(txt);
+                if (mark.note) {
+                    const note = document.createElement('span');
+                    note.className = 'block text-[11px] text-neon-500/90 italic mt-1';
+                    note.textContent = '✎ ' + mark.note;
+                    main.appendChild(note);
+                }
                 main.appendChild(meta);
                 main.addEventListener('click', async () => {
                     closeChaptersDrawer();
@@ -769,6 +886,18 @@
                     updateProgress();
                     persistProgress();
                 });
+                const edit = document.createElement('button');
+                edit.className = 'text-slate-500 hover:text-neon-500 px-1 text-xs';
+                edit.textContent = '✎';
+                edit.title = 'Añadir o editar nota';
+                edit.addEventListener('click', () => {
+                    const note = prompt('Tu nota sobre esta frase:', mark.note || '');
+                    if (note === null) return;
+                    mark.note = note.trim();
+                    renderBookmarks();
+                    persistProgress();
+                });
+                row.appendChild(edit);
                 const del = document.createElement('button');
                 del.className = 'text-slate-500 hover:text-red-400 px-1 text-xs';
                 del.textContent = '✕';
@@ -785,6 +914,25 @@
             });
         }
         bookmarkBtn.addEventListener('click', toggleBookmark);
+
+        exportNotesBtn.addEventListener('click', () => {
+            if (bookmarks.length === 0) { alert('Todavía no hay frases marcadas.'); return; }
+            const lines = [pdfTitle.textContent, 'Frases marcadas y notas', ''];
+            bookmarks.forEach(b => {
+                lines.push(`— Pág. ${b.page}: “${b.text.trim()}”`);
+                if (b.note) lines.push(`  Nota: ${b.note}`);
+                lines.push('');
+            });
+            const blob = new Blob([lines.join('\n')], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${pdfTitle.textContent.replace('.pdf', '')}_notas.txt`;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+        });
 
         // --- CARGA Y DETECCIÓN DE ARCHIVO RÁPIDA (CARGA INSTANTÁNEA) ---
         pdfInput.addEventListener('change', async (e) => {
@@ -826,6 +974,7 @@
                 chapters = [];
                 chaptersFromOutline = false;
                 bookmarks = [];
+                pronunciation = {};
                 resumePage = 1;
                 resumeSentence = 0;
                 ocrContrast = 1.25;
@@ -836,11 +985,13 @@
                     resumePage = Math.min(Math.max(1, saved.currentPage || 1), totalPages);
                     resumeSentence = saved.currentSentenceIndex || 0;
                     ocrContrast = saved.contrast || 1.25;
+                    pronunciation = saved.pronunciation || {};
                     if (saved.chapters && saved.chapters.length > 1) {
                         chapters = saved.chapters;
                         chaptersFromOutline = !!saved.chaptersFromOutline;
                     }
                 }
+                pronunciationInput.value = Object.entries(pronunciation).map(([w, say]) => `${w} = ${say}`).join('\n');
                 appliedContrast = ocrContrast;
                 contrastRange.value = ocrContrast;
                 contrastVal.textContent = ocrContrast.toFixed(2);
@@ -933,7 +1084,7 @@
                     }
                 }
                 
-                const finalStr = pageString || `(Página ${pageNumber} sin contenido de texto reconocible)`;
+                const finalStr = stripHeaderFooter(pageString) || `(Página ${pageNumber} sin contenido de texto reconocible)`;
                 pageTexts[pageNumber - 1] = finalStr;
 
                 // Detección ligera de capítulos sobre esta página
@@ -1311,6 +1462,7 @@
                 chapters: chapters,
                 bookmarks: bookmarks,
                 contrast: ocrContrast,
+                pronunciation: pronunciation,
                 bookId: currentBookId,
                 timestamp: new Date().toISOString()
             };
@@ -1345,6 +1497,7 @@
                             chapters: data.chapters || [],
                             bookmarks: data.bookmarks || [],
                             contrast: data.contrast || 1.25,
+                            pronunciation: data.pronunciation || {},
                             updatedAt: Date.now()
                         });
                         loaderState.classList.add('hidden');
@@ -1500,7 +1653,14 @@
         // --- CONTROL DE AUDIO Y SINTETIZADOR ---
         async function playCurrentSentence() {
             if (currentSentenceIndex >= sentences.length) {
-                if (currentPage < totalPages) {
+                const idx = chapters.reduce((acc, c, i) => (c.page <= currentPage ? i : acc), 0);
+                if (sleepAtChapterEnd && chapters.length > 1 && currentPage >= chapterEndPage(idx)) {
+                    sleepAtChapterEnd = false;
+                    sleepSelect.value = '0';
+                    stopAudio();
+                    speechStatusText.textContent = 'Fin del capítulo. Buenas noches 🌙';
+                    persistProgress();
+                } else if (currentPage < totalPages) {
                     await loadPageContent(currentPage + 1);
                     playCurrentSentence();
                 } else {
@@ -1520,7 +1680,7 @@
             }
 
             setTimeout(() => {
-                currentUtterance = new SpeechSynthesisUtterance(textToSpeak);
+                currentUtterance = new SpeechSynthesisUtterance(applyPronunciation(textToSpeak));
                 if (selectedVoice) currentUtterance.voice = selectedVoice;
                 
                 if (selectedVoice && selectedVoice.lang) {
@@ -1608,6 +1768,7 @@
             const progress = ((currentSentenceIndex + 1) / sentences.length) * 100;
             progressBar.style.width = `${progress}%`;
             progressText.textContent = `${Math.round(progress)}% de pág. ${currentPage}`;
+            updateTimeRemaining();
         }
 
         // --- EVENT LISTENERS PARA CONTROLES ---
@@ -1700,6 +1861,12 @@
                 const voiceName = selectedOption.getAttribute('data-name');
                 selectedVoice = voices.find(v => v.name === voiceName);
             }
+            pronunciation = {};
+            pronunciationInput.value.split('\n').forEach(line => {
+                const m = line.match(/^\s*(.+?)\s*[=:]\s*(.+?)\s*$/);
+                if (m) pronunciation[m[1]] = m[2];
+            });
+            setSleepTimer(sleepSelect.value);
             settingsModal.classList.add('hidden');
             persistProgress();
             if (pdfDoc && ocrContrast !== appliedContrast) {
