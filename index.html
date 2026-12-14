@@ -240,6 +240,11 @@
                 <i class="ph-bold ph-upload-simple text-lg"></i>
                 Cargar PDF o Sesión LOGOVOX
             </button>
+            <div id="saved-books" class="hidden text-left mt-2">
+                <p class="text-[11px] font-mono text-slate-400 mb-2">CONTINUAR LEYENDO</p>
+                <div id="saved-books-list" class="space-y-2"></div>
+                <p class="text-[10px] text-slate-500 mt-2 leading-relaxed">Solo se guardan tu avance y tus marcadores en este dispositivo, no el libro. Al volver a cargar el mismo PDF, retomas donde ibas.</p>
+            </div>
         </div>
     </main>
 
@@ -366,6 +371,11 @@
                     </button>
                 </div>
 
+                <!-- Marcar frase favorita -->
+                <button id="bookmark-btn" class="w-10 h-10 rounded-2xl bg-darkbg border border-darkborder text-slate-300 flex items-center justify-center hover:text-neon-500 hover:border-neon-500/40 transition active:scale-90" title="Marcar esta frase">
+                    <i class="ph-bold ph-bookmark-simple text-lg"></i>
+                </button>
+
                 <!-- Modo Auto-scroll -->
                 <button id="autoscroll-btn" class="w-10 h-10 rounded-2xl bg-darkbg border border-neon-500 text-neon-500 font-mono text-xs flex items-center justify-center transition active:scale-90" title="Auto-scroll activado">
                     <i class="ph-bold ph-arrows-down-up text-lg"></i>
@@ -389,9 +399,15 @@
                     </button>
                 </div>
 
-                <div id="chapters-list-container" class="space-y-1.5 overflow-y-auto max-h-[75vh] pr-1">
+                <div id="chapters-list-container" class="space-y-1.5 overflow-y-auto max-h-[42vh] pr-1">
                     <!-- Los elementos de capítulo se insertarán dinámicamente -->
                 </div>
+
+                <h3 class="font-bold text-sm text-white flex items-center gap-2 border-b border-darkborder pb-3 mt-5 mb-3">
+                    <i class="ph-bold ph-bookmark-simple text-neon-500"></i>
+                    Frases marcadas
+                </h3>
+                <div id="bookmarks-list-container" class="space-y-1.5 overflow-y-auto max-h-[28vh] pr-1"></div>
             </div>
 
             <div class="border-t border-darkborder pt-3">
@@ -441,6 +457,16 @@
                 <input type="range" id="fontsize-range" min="14" max="24" step="1" value="16" class="w-full accent-neon-500 bg-darkbg h-2 rounded-lg cursor-pointer">
             </div>
 
+            <!-- Contraste para libros viejos escaneados (OCR) -->
+            <div class="space-y-2">
+                <div class="flex justify-between text-xs font-mono">
+                    <span class="text-slate-400">CONTRASTE DEL ESCANEO (OCR)</span>
+                    <span id="contrast-val" class="text-neon-500">1.25</span>
+                </div>
+                <input type="range" id="contrast-range" min="1" max="2" step="0.05" value="1.25" class="w-full accent-neon-500 bg-darkbg h-2 rounded-lg cursor-pointer">
+                <p class="text-[10px] text-slate-500 leading-relaxed">Súbelo si el papel está amarillento o la tinta se ve débil; al aplicar se vuelve a reconocer la página actual.</p>
+            </div>
+
             <button id="save-settings-btn" class="w-full bg-neon-500 text-darkbg font-bold py-3 rounded-2xl text-xs uppercase tracking-wider neon-glow hover:bg-neon-400 transition">
                 Aplicar Cambios
             </button>
@@ -472,6 +498,13 @@
         let speechPitch = 1.0;
         let currentUtterance = null;
         let isParsingInBackground = false;
+        let bookmarks = []; // [{ page, sentenceIndex, text, createdAt }]
+        let ocrContrast = 1.25; // contraste aplicado antes del OCR
+        let appliedContrast = 1.25;
+        let currentBookId = null;
+        let resumePage = 1;
+        let resumeSentence = 0;
+        let saveTimer = null;
 
         // Elementos DOM
         const pdfInput = document.getElementById('pdf-input');
@@ -547,12 +580,19 @@
         const pitchVal = document.getElementById('pitch-val');
         const fontsizeRange = document.getElementById('fontsize-range');
         const fontsizeVal = document.getElementById('fontsize-val');
+        const contrastRange = document.getElementById('contrast-range');
+        const contrastVal = document.getElementById('contrast-val');
+        const bookmarkBtn = document.getElementById('bookmark-btn');
+        const bookmarksListContainer = document.getElementById('bookmarks-list-container');
+        const savedBooksBox = document.getElementById('saved-books');
+        const savedBooksList = document.getElementById('saved-books-list');
 
         const speeds = [0.8, 1.0, 1.2, 1.5, 1.75, 2.0];
 
         // --- INICIALIZACIÓN DE VOCES ---
         window.addEventListener('DOMContentLoaded', () => {
             initVoices();
+            renderSavedBooks();
             if (speechSynthesis.onvoiceschanged !== undefined) {
                 speechSynthesis.onvoiceschanged = initVoices;
             }
@@ -577,6 +617,175 @@
             });
         }
 
+        // --- GUARDADO LIGERO (sin guardar el libro) ---
+        // En GitHub no se guarda nada del libro: el repositorio queda limpio.
+        // Solo se guarda en el navegador (IndexedDB) una ficha pequeña por
+        // libro: su huella digital, página y frase donde ibas, marcadores,
+        // capítulos y contraste. Al recargar la página o volver a cargar el
+        // mismo PDF, la huella coincide y todo se retoma donde quedó.
+        function openLogovoxDB() {
+            return new Promise((resolve, reject) => {
+                const req = indexedDB.open('logovox-db', 1);
+                req.onupgradeneeded = () => req.result.createObjectStore('books', { keyPath: 'id' });
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+        async function idbOp(mode, run) {
+            const db = await openLogovoxDB();
+            return new Promise((resolve, reject) => {
+                const tx = db.transaction('books', mode);
+                const req = run(tx.objectStore('books'));
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error);
+            });
+        }
+        const idbGet = id => idbOp('readonly', st => st.get(id)).catch(() => null);
+        const idbAll = () => idbOp('readonly', st => st.getAll()).catch(() => []);
+        const idbPut = rec => idbOp('readwrite', st => st.put(rec));
+        const idbDelete = id => idbOp('readwrite', st => st.delete(id)).catch(() => {});
+
+        async function bookFingerprint(arrayBuffer, fileName) {
+            try {
+                const hash = await crypto.subtle.digest('SHA-256', arrayBuffer);
+                return [...new Uint8Array(hash)].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32);
+            } catch (e) {
+                return fileName + '|' + arrayBuffer.byteLength;
+            }
+        }
+
+        function persistProgress() {
+            if (!currentBookId) return;
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(async () => {
+                try {
+                    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+                    await idbPut({
+                        id: currentBookId,
+                        title: pdfTitle.textContent,
+                        totalPages: totalPages,
+                        currentPage: currentPage,
+                        currentSentenceIndex: currentSentenceIndex,
+                        chapters: chapters,
+                        chaptersFromOutline: chaptersFromOutline,
+                        bookmarks: bookmarks,
+                        contrast: ocrContrast,
+                        updatedAt: Date.now()
+                    });
+                } catch (e) {
+                    console.warn('No se pudo guardar el avance', e);
+                }
+            }, 600);
+        }
+
+        async function renderSavedBooks() {
+            const books = (await idbAll()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+            savedBooksList.innerHTML = '';
+            savedBooksBox.classList.toggle('hidden', books.length === 0);
+            books.forEach(book => {
+                const row = document.createElement('div');
+                row.className = 'flex items-center gap-2 bg-darkcard border border-darkborder rounded-2xl p-3';
+                const main = document.createElement('button');
+                main.className = 'flex-1 text-left min-w-0';
+                const name = document.createElement('span');
+                name.className = 'block text-xs font-bold text-white truncate';
+                name.textContent = book.title;
+                const meta = document.createElement('span');
+                meta.className = 'block text-[10px] font-mono text-neon-500 mt-0.5';
+                const marks = (book.bookmarks || []).length;
+                meta.textContent = `Vas por la pág. ${book.currentPage} de ${book.totalPages}` +
+                    (marks ? ` · ${marks} frase${marks > 1 ? 's' : ''} marcada${marks > 1 ? 's' : ''}` : '') +
+                    ' · toca y vuelve a cargar el PDF';
+                main.appendChild(name);
+                main.appendChild(meta);
+                main.addEventListener('click', () => pdfInput.click());
+                const del = document.createElement('button');
+                del.className = 'text-slate-500 hover:text-red-400 px-1 text-sm';
+                del.textContent = '✕';
+                del.title = 'Olvidar avance y marcadores de este libro';
+                del.addEventListener('click', async () => {
+                    await idbDelete(book.id);
+                    renderSavedBooks();
+                });
+                row.appendChild(main);
+                row.appendChild(del);
+                savedBooksList.appendChild(row);
+            });
+        }
+
+        // --- FRASES MARCADAS ---
+        function isCurrentBookmarked() {
+            return bookmarks.some(b => b.page === currentPage && b.sentenceIndex === currentSentenceIndex);
+        }
+        function updateBookmarkBtn() {
+            const active = isCurrentBookmarked();
+            bookmarkBtn.classList.toggle('text-neon-500', active);
+            bookmarkBtn.classList.toggle('border-neon-500', active);
+            bookmarkBtn.classList.toggle('text-slate-300', !active);
+        }
+        function toggleBookmark() {
+            const text = (sentences[currentSentenceIndex] || '').trim();
+            if (!text) return;
+            const at = bookmarks.findIndex(b => b.page === currentPage && b.sentenceIndex === currentSentenceIndex);
+            if (at >= 0) {
+                bookmarks.splice(at, 1);
+                speechStatusText.textContent = 'Marca quitada';
+            } else {
+                bookmarks.push({ page: currentPage, sentenceIndex: currentSentenceIndex, text, createdAt: Date.now() });
+                bookmarks.sort((a, b) => a.page - b.page || a.sentenceIndex - b.sentenceIndex);
+                speechStatusText.textContent = 'Frase marcada ✓';
+            }
+            renderBookmarks();
+            updateBookmarkBtn();
+            persistProgress();
+        }
+        function renderBookmarks() {
+            bookmarksListContainer.innerHTML = '';
+            if (bookmarks.length === 0) {
+                const empty = document.createElement('p');
+                empty.className = 'text-[11px] text-slate-500 leading-relaxed';
+                empty.textContent = 'Todavía no hay frases marcadas. Toca el botón de marcador mientras lees para guardar la frase actual.';
+                bookmarksListContainer.appendChild(empty);
+                return;
+            }
+            bookmarks.forEach((mark, idx) => {
+                const row = document.createElement('div');
+                row.className = 'flex items-start gap-1 bg-darkbg border border-darkborder rounded-xl p-2.5';
+                const main = document.createElement('button');
+                main.className = 'flex-1 text-left min-w-0';
+                const txt = document.createElement('span');
+                txt.className = 'block text-[11px] text-slate-300 leading-snug';
+                txt.textContent = '“' + (mark.text.length > 140 ? mark.text.slice(0, 140) + '…' : mark.text) + '”';
+                const meta = document.createElement('span');
+                meta.className = 'block text-[10px] font-mono text-neon-500 mt-1';
+                meta.textContent = 'Pág. ' + mark.page;
+                main.appendChild(txt);
+                main.appendChild(meta);
+                main.addEventListener('click', async () => {
+                    closeChaptersDrawer();
+                    await loadPageContent(mark.page);
+                    currentSentenceIndex = Math.min(mark.sentenceIndex, Math.max(0, sentences.length - 1));
+                    highlightCurrentSentence();
+                    updateProgress();
+                    persistProgress();
+                });
+                const del = document.createElement('button');
+                del.className = 'text-slate-500 hover:text-red-400 px-1 text-xs';
+                del.textContent = '✕';
+                del.title = 'Quitar esta marca';
+                del.addEventListener('click', () => {
+                    bookmarks.splice(idx, 1);
+                    renderBookmarks();
+                    updateBookmarkBtn();
+                    persistProgress();
+                });
+                row.appendChild(main);
+                row.appendChild(del);
+                bookmarksListContainer.appendChild(row);
+            });
+        }
+        bookmarkBtn.addEventListener('click', toggleBookmark);
+
         // --- CARGA Y DETECCIÓN DE ARCHIVO RÁPIDA (CARGA INSTANTÁNEA) ---
         pdfInput.addEventListener('change', async (e) => {
             const file = e.target.files[0];
@@ -596,40 +805,70 @@
             pdfTitle.textContent = file.name;
             emptyState.classList.add('hidden');
             loaderState.classList.remove('hidden');
+            appView.classList.add('hidden');
             btnExecuteAudiobook.classList.add('hidden');
-            
+
             pdfLoadProgress.style.width = '10%';
             pdfLoadPercent.textContent = '10%';
             loaderStatus.textContent = 'Abriendo estructura del documento...';
 
             try {
                 const arrayBuffer = await file.arrayBuffer();
+                // Huella del libro: identifica el mismo PDF sin guardarlo
+                currentBookId = await bookFingerprint(arrayBuffer, file.name);
+                const saved = await idbGet(currentBookId);
+
                 pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
                 totalPages = pdfDoc.numPages;
                 totalPagesNum.textContent = totalPages;
 
-                // Inicializar arreglo de páginas vacías
                 pageTexts = new Array(totalPages).fill(null);
                 chapters = [];
                 chaptersFromOutline = false;
+                bookmarks = [];
+                resumePage = 1;
+                resumeSentence = 0;
+                ocrContrast = 1.25;
 
-                // Cargar inmediatamente solo la PÁGINA 1 para inicio ultra-rápido
-                loaderStatus.textContent = 'Cargando texto inicial...';
-                await loadSinglePageText(1);
+                if (saved) {
+                    // Mismo libro de antes: retomar avance y marcadores
+                    bookmarks = saved.bookmarks || [];
+                    resumePage = Math.min(Math.max(1, saved.currentPage || 1), totalPages);
+                    resumeSentence = saved.currentSentenceIndex || 0;
+                    ocrContrast = saved.contrast || 1.25;
+                    if (saved.chapters && saved.chapters.length > 1) {
+                        chapters = saved.chapters;
+                        chaptersFromOutline = !!saved.chaptersFromOutline;
+                    }
+                }
+                appliedContrast = ocrContrast;
+                contrastRange.value = ocrContrast;
+                contrastVal.textContent = ocrContrast.toFixed(2);
 
-                // Índice real del PDF si lo trae: nombres y páginas de cada
-                // capítulo sin tener que leer el libro entero.
-                await loadOutlineChapters();
-                if (chapters.length === 0) generateFallbackChapters();
+                loaderStatus.textContent = saved
+                    ? `Retomando donde ibas: página ${resumePage}...`
+                    : 'Cargando texto inicial...';
+                await loadSinglePageText(resumePage);
+
+                if (chapters.length === 0) {
+                    // Índice real del PDF si lo trae: nombres y páginas de cada
+                    // capítulo sin tener que leer el libro entero.
+                    await loadOutlineChapters();
+                    if (chapters.length === 0) generateFallbackChapters();
+                }
                 populateChaptersMenu();
+                renderBookmarks();
 
-                // Habilitar botón de reproducir de inmediato
                 pdfLoadProgress.style.width = '100%';
                 pdfLoadPercent.textContent = '100%';
-                loaderStatus.textContent = '¡Listo! Puedes empezar a escuchar ahora mismo.';
+                loaderStatus.textContent = saved
+                    ? `¡Listo! Retomas en la página ${resumePage} con ${bookmarks.length} frase(s) marcada(s).`
+                    : '¡Listo! Puedes empezar a escuchar ahora mismo.';
                 btnExecuteAudiobook.classList.remove('hidden');
 
-                // Iniciar escaneo ligero de fondo para el resto de páginas
+                currentPage = resumePage;
+                currentSentenceIndex = resumeSentence;
+                persistProgress();
                 startBackgroundParsing();
 
             } catch (err) {
@@ -637,6 +876,7 @@
                 alert('Error al abrir el PDF: ' + err.message);
                 loaderState.classList.add('hidden');
                 emptyState.classList.remove('hidden');
+                renderSavedBooks();
             }
         });
 
@@ -859,7 +1099,7 @@
                 const data = imageData.data;
                 for (let i = 0; i < data.length; i += 4) {
                     let gray = (data[i] * 0.299) + (data[i + 1] * 0.587) + (data[i + 2] * 0.114);
-                    gray = Math.max(0, Math.min(255, (gray - 128) * 1.25 + 128));
+                    gray = Math.max(0, Math.min(255, (gray - 128) * ocrContrast + 128));
                     data[i] = data[i + 1] = data[i + 2] = gray;
                 }
                 context.putImageData(imageData, 0, 0);
@@ -1045,6 +1285,7 @@
             chaptersBtn.classList.remove('hidden');
             exportSessionBtn.classList.remove('hidden');
             headerAudioControls.classList.remove('hidden');
+            persistProgress();
         }
 
         function jumpToChapter(index) {
@@ -1068,6 +1309,9 @@
                 currentPage: currentPage,
                 currentSentenceIndex: currentSentenceIndex,
                 chapters: chapters,
+                bookmarks: bookmarks,
+                contrast: ocrContrast,
+                bookId: currentBookId,
                 timestamp: new Date().toISOString()
             };
 
@@ -1086,28 +1330,48 @@
 
         function loadLogovoxSessionFile(file) {
             const reader = new FileReader();
-            reader.onload = (e) => {
+            reader.onload = async (e) => {
                 try {
                     const data = JSON.parse(e.target.result);
+                    if (data.bookId) {
+                        // Respaldo ligero: se guarda la ficha y al cargar el
+                        // mismo PDF se retoma avance y marcadores.
+                        await idbPut({
+                            id: data.bookId,
+                            title: data.title || file.name,
+                            totalPages: data.totalPages || 1,
+                            currentPage: data.currentPage || 1,
+                            currentSentenceIndex: data.currentSentenceIndex || 0,
+                            chapters: data.chapters || [],
+                            bookmarks: data.bookmarks || [],
+                            contrast: data.contrast || 1.25,
+                            updatedAt: Date.now()
+                        });
+                        loaderState.classList.add('hidden');
+                        appView.classList.add('hidden');
+                        emptyState.classList.remove('hidden');
+                        await renderSavedBooks();
+                        alert('Sesión restaurada. Ahora carga el PDF del libro y retomarás donde ibas, con tus marcadores.');
+                        return;
+                    }
+                    currentBookId = null;
                     pdfTitle.textContent = data.title || file.name;
                     totalPages = data.totalPages || 1;
                     totalPagesNum.textContent = totalPages;
                     chapters = data.chapters || [];
+                    bookmarks = data.bookmarks || [];
                     pageTexts = new Array(totalPages).fill(null);
-
                     if (chapters.length === 0) generateFallbackChapters();
-
                     populateChaptersMenu();
-
+                    renderBookmarks();
                     emptyState.classList.add('hidden');
                     loaderState.classList.add('hidden');
                     appView.classList.remove('hidden');
-
                     currentPage = data.currentPage || 1;
-                    currentSentenceIndex = data.currentSentenceIndex || 0;
-
-                    loadPageContent(currentPage);
-
+                    await loadPageContent(currentPage);
+                    currentSentenceIndex = Math.min(data.currentSentenceIndex || 0, Math.max(0, sentences.length - 1));
+                    highlightCurrentSentence();
+                    updateProgress();
                 } catch (err) {
                     alert('Error al importar archivo de sesión LOGOVOX: ' + err.message);
                 }
@@ -1138,11 +1402,14 @@
         }
 
         // Botón "Ejecutar Audiolibro"
-        btnExecuteAudiobook.addEventListener('click', () => {
+        btnExecuteAudiobook.addEventListener('click', async () => {
             loaderState.classList.add('hidden');
             appView.classList.remove('hidden');
-            currentPage = 1;
-            loadPageContent(currentPage);
+            await loadPageContent(resumePage || 1);
+            currentSentenceIndex = Math.min(resumeSentence || 0, Math.max(0, sentences.length - 1));
+            highlightCurrentSentence();
+            updateProgress();
+            persistProgress();
         });
 
         // --- CARGAR TEXTO DE LA PÁGINA ON-DEMAND ---
@@ -1191,6 +1458,7 @@
             currentSentenceIndex = 0;
             renderInteractiveText();
             updateProgress();
+            persistProgress();
         }
 
         // Renderizar spans interactivos para cada frase
@@ -1215,6 +1483,7 @@
 
         // Resaltado de la oración activa
         function highlightCurrentSentence() {
+            updateBookmarkBtn();
             const spans = readerContent.querySelectorAll('.sentence-block');
             spans.forEach((span, i) => {
                 if (i === currentSentenceIndex) {
@@ -1268,6 +1537,7 @@
                     equalizer.classList.remove('paused');
                     speechStatusText.textContent = 'Reproduciendo...';
                     highlightCurrentSentence();
+                    persistProgress();
                 };
 
                 currentUtterance.onend = () => {
@@ -1312,6 +1582,7 @@
                 isPlaying = false;
                 equalizer.classList.add('paused');
                 speechStatusText.textContent = 'Pausado';
+                persistProgress();
             }
         }
 
@@ -1326,6 +1597,7 @@
             currentSentenceIndex = index;
             highlightCurrentSentence();
             updateProgress();
+            persistProgress();
             if (isPlaying) {
                 playCurrentSentence();
             }
@@ -1417,14 +1689,34 @@
             readerContent.style.fontSize = `${size}px`;
         });
 
-        document.getElementById('save-settings-btn').addEventListener('click', () => {
+        contrastRange.addEventListener('input', (e) => {
+            ocrContrast = parseFloat(e.target.value);
+            contrastVal.textContent = ocrContrast.toFixed(2);
+        });
+
+        document.getElementById('save-settings-btn').addEventListener('click', async () => {
             const selectedOption = voiceSelect.selectedOptions[0];
             if (selectedOption) {
                 const voiceName = selectedOption.getAttribute('data-name');
                 selectedVoice = voices.find(v => v.name === voiceName);
             }
             settingsModal.classList.add('hidden');
-            if (isPlaying) playCurrentSentence();
+            persistProgress();
+            if (pdfDoc && ocrContrast !== appliedContrast) {
+                // Nuevo contraste: olvidar el texto reconocido y releer la
+                // página actual con el ajuste nuevo, sin perder el punto.
+                appliedContrast = ocrContrast;
+                const keepSentence = currentSentenceIndex;
+                pageTexts = new Array(totalPages).fill(null);
+                await loadPageContent(currentPage);
+                currentSentenceIndex = Math.min(keepSentence, Math.max(0, sentences.length - 1));
+                highlightCurrentSentence();
+                updateProgress();
+                persistProgress();
+                startBackgroundParsing();
+            } else if (isPlaying) {
+                playCurrentSentence();
+            }
         });
     </script>
 </body>
